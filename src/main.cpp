@@ -36,6 +36,7 @@
 #include <vector>
 
 #if defined(__ANDROID__)
+#include <sys/sysmacros.h>
 #include <sys/system_properties.h>
 #endif
 
@@ -159,6 +160,8 @@ struct PropertyMapping {
     size_t length = 0;
     off_t offset = 0;
     int prot = PROT_READ;
+    dev_t device = 0;
+    ino_t inode = 0;
     std::string path;
 };
 
@@ -234,7 +237,8 @@ static bool parse_mapping_permissions(const std::string& perms, int* prot) {
     return true;
 }
 
-static bool collect_property_mappings(std::vector<PropertyMapping>* mappings) {
+bool collect_property_mappings(std::vector<PropertyMapping>* mappings,
+                               bool properties_only = true) {
     FILE* maps = fopen("/proc/self/maps", "re");
     if (maps == nullptr) {
         fprintf(stderr, "resetprop: failed to open /proc/self/maps: %s\n", strerror(errno));
@@ -268,7 +272,7 @@ static bool collect_property_mappings(std::vector<PropertyMapping>* mappings) {
             path.pop_back();
         }
 
-        if (path.rfind(kPropertyDir, 0) != 0) {
+        if (properties_only && path.rfind(kPropertyDir, 0) != 0) {
             continue;
         }
 
@@ -284,10 +288,13 @@ static bool collect_property_mappings(std::vector<PropertyMapping>* mappings) {
         mapping.length = static_cast<size_t>(end - start);
         mapping.offset = static_cast<off_t>(offset);
         mapping.prot = prot;
+        mapping.device = makedev(major, minor);
+        mapping.inode = inode;
         mapping.path = std::move(path);
         mappings->push_back(std::move(mapping));
     }
 
+    ok = ferror(maps) == 0 && ok;
     free(line);
     fclose(maps);
     return ok;
@@ -356,10 +363,6 @@ public:
         if (!active_) {
             return false;
         }
-        if (find_mapping(mappings_, addr) != nullptr) {
-            return true;
-        }
-
         std::vector<PropertyMapping> current;
         if (!collect_property_mappings(&current)) {
             return false;
@@ -375,7 +378,45 @@ public:
             return false;
         }
         // Recorded so the destructor restores the original protection.
-        mappings_.push_back(*mapping);
+        if (find_mapping(mappings_, addr) == nullptr) {
+            mappings_.push_back(*mapping);
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool serial_mappings_writable() const {
+        std::vector<PropertyMapping> current;
+        if (!active_ || !collect_property_mappings(&current, false)) {
+            return false;
+        }
+        for (const auto* root : {kPropertyDir, kAppcompatDir}) {
+            struct stat status{};
+            if (stat(root, &status) != 0) {
+                if (std::strcmp(root, kAppcompatDir) == 0 && errno == ENOENT) {
+                    continue;
+                }
+                return false;
+            }
+            std::string path;
+            std::string error;
+            if (!resetprop::resolve_property_serial_path(root, &path, &error) ||
+                stat(path.c_str(), &status) != 0) {
+                return false;
+            }
+            bool found = false;
+            for (const auto& mapping : current) {
+                if (mapping.device != status.st_dev || mapping.inode != status.st_ino) {
+                    continue;
+                }
+                found = true;
+                if ((mapping.prot & PROT_WRITE) == 0) {
+                    return false;
+                }
+            }
+            if (!found) {
+                return false;
+            }
+        }
         return true;
     }
 
@@ -712,12 +753,11 @@ static bool set_property_direct(ScopedPropertyWriteAccess& access,
     if (pi == nullptr) {
         return false;
     }
-    // The lookup above may have mapped this property's context area for the first time.
-    // __system_property_update writes the dirty backup area, the serial and the value, all
-    // inside that mapping.
-    if (!access.ensure_writable(pi)) {
-        verbose_log(std::string("property area holding ") + name +
-                    " is not writable, falling back to prop-area edit");
+    // Bionic also writes the global serial, whose cached mapping can retain an old namespace
+    // path. Check every alias by file identity before allowing any in-process update.
+    if (!access.ensure_writable(pi) || !access.serial_mappings_writable()) {
+        verbose_log(std::string("property mappings for ") + name +
+                    " are not writable, falling back to prop-area edit");
         return false;
     }
     auto* mutable_pi = const_cast<prop_info*>(pi);
