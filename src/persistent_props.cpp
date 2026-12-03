@@ -17,8 +17,12 @@ namespace resetprop {
 
 namespace {
 
-constexpr const char* kPersistPropDir = "/data/property";
-constexpr const char* kPersistPropFile = "/data/property/persistent_properties";
+#if !defined(PERSIST_PROP_DIR)
+#define PERSIST_PROP_DIR "/data/property"
+#endif
+
+constexpr const char* kPersistPropDir = PERSIST_PROP_DIR;
+constexpr const char* kPersistPropFile = PERSIST_PROP_DIR "/persistent_properties";
 
 std::string format_errno(const std::string& prefix, const std::string& path) {
     return prefix + " " + path + ": " + std::strerror(errno);
@@ -96,6 +100,9 @@ bool write_atomic_file(const std::string& path,
     while (offset < size) {
         const ssize_t n = write(fd, data + offset, size - offset);
         if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             *error = "write failed: " + std::string(std::strerror(errno));
             ok = false;
             break;
@@ -103,16 +110,10 @@ bool write_atomic_file(const std::string& path,
         offset += static_cast<std::size_t>(n);
     }
 
-    struct stat st {};
-    if (ok && stat(path.c_str(), &st) == 0) {
-        if (fchmod(fd, st.st_mode) != 0) {
-            *error = "fchmod failed: " + std::string(std::strerror(errno));
-            ok = false;
-        } else if (fchown(fd, st.st_uid, st.st_gid) != 0) {
-            *error = "fchown failed: " + std::string(std::strerror(errno));
-            ok = false;
-        }
-    } else if (ok && fchmod(fd, 0600) != 0) {
+    // init skips persistent property files accessible by group or others
+    // ("Skipping insecure file"), so enforce 0600 even when replacing a
+    // file whose permissions were loosened externally.
+    if (ok && fchmod(fd, 0600) != 0) {
         *error = "fchmod failed: " + std::string(std::strerror(errno));
         ok = false;
     }
@@ -304,8 +305,9 @@ bool save_proto_properties(const PersistentPropertyMap& properties, std::string*
 }
 
 bool get_legacy_prop_path(const std::string& name, std::string* path, std::string* error) {
-    if (name.empty()) {
-        *error = "property name is empty";
+    if (name.empty() || name == "." || name == ".." || name == "persistent_properties" ||
+        name.find('/') != std::string::npos || name.find('\\') != std::string::npos) {
+        *error = "invalid persistent property name: " + name;
         return false;
     }
     *path = std::string(kPersistPropDir) + "/" + name;

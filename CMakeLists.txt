@@ -34,4 +34,14 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     -Wl,--export-dynamic-symbol=__system_property_update -Wl,--wrap=mmap)
   target_link_libraries(resetprop_write_access_test PRIVATE ${CMAKE_DL_LIBS})
   add_test(NAME resetprop_write_access COMMAND resetprop_write_access_test)
+
+  add_executable(resetprop_persistent_props_test
+    tests/persistent_props_test.cpp
+    src/persistent_props.cpp
+  )
+  target_compile_definitions(resetprop_persistent_props_test PRIVATE
+    PERSIST_PROP_DIR="${CMAKE_CURRENT_BINARY_DIR}/persist_props"
+  )
+  target_compile_options(resetprop_persistent_props_test PRIVATE -UNDEBUG)
+  add_test(NAME resetprop_persistent_props COMMAND resetprop_persistent_props_test)
 endif()
